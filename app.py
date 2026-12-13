@@ -3,11 +3,10 @@ import shutil
 import tempfile
 import threading
 import time
-import urllib.error
-import urllib.request
 import uuid
 from urllib.parse import urlparse
 
+import requests
 import yt_dlp
 from flask import Flask, Response, jsonify, request, send_file
 
@@ -20,16 +19,16 @@ ALLOWED_HOSTS = ("facebook.com", "fb.watch", "fb.com", "tiktok.com")
 MAX_BYTES = 300 * 1024 * 1024  # 300 Mo maximum par téléchargement
 MAX_JOBS = 3          # téléchargements en même temps au maximum
 JOB_TTL = 330         # une place bloquée est libérée d'office après 5,5 min
+
+# Relais Groq : quand le navigateur ne peut pas appeler Groq directement, l'appli envoie le son ici,
+# et c'est ce serveur qui le transmet à Groq. La clé Groq de la personne n'est ni enregistrée ni écrite dans les journaux.
+GROQ_URL = os.environ.get("GROQ_URL", "https://api.groq.com/openai/v1/audio/transcriptions")
+GROQ_MODELS = ("whisper-large-v3-turbo", "whisper-large-v3")   # seuls ces modèles sont acceptés
+GROQ_FORMATS = ("text", "json", "verbose_json")
+GROQ_MAX = 25 * 1024 * 1024    # Groq refuse plus de 25 Mo par fichier
+app.config["MAX_CONTENT_LENGTH"] = GROQ_MAX + 1024 * 1024
 _jobs = {}
 _lock = threading.Lock()
-
-# --- Relais Groq : le navigateur envoie le son ici, le serveur le transmet à Groq (utile si le navigateur ne peut pas appeler Groq lui-même) ---
-GROQ_URL = os.environ.get("GROQ_URL", "https://api.groq.com/openai/v1/audio/transcriptions")
-MAX_RELAY_BYTES = 26 * 1024 * 1024   # Groq refuse plus de 25 Mo par fichier (+ marge pour les champs du formulaire)
-MAX_RELAYS = 3                       # transmissions en même temps au maximum
-RELAY_TTL = 200                      # une place bloquée est libérée d'office après 200 s
-_relays = {}
-app.config["MAX_CONTENT_LENGTH"] = MAX_RELAY_BYTES
 
 
 def take_slot():
@@ -49,23 +48,6 @@ def free_slot(k):
         _jobs.pop(k, None)
 
 
-def take_relay():
-    now = time.time()
-    with _lock:
-        for k in [k for k, t in _relays.items() if now - t > RELAY_TTL]:
-            del _relays[k]
-        if len(_relays) >= MAX_RELAYS:
-            return None
-        k = uuid.uuid4().hex
-        _relays[k] = now
-        return k
-
-
-def free_relay(k):
-    with _lock:
-        _relays.pop(k, None)
-
-
 def host_ok(url):
     try:
         u = urlparse(url)
@@ -83,7 +65,9 @@ def cors(resp):
     if origin == ALLOWED_ORIGIN or origin.startswith("http://localhost"):
         resp.headers["Access-Control-Allow-Origin"] = origin
         resp.headers["Vary"] = "Origin"
+        resp.headers["Access-Control-Expose-Headers"] = "Retry-After"
         if request.method == "OPTIONS":
+            # « Pré-vérification » que le navigateur fait avant d'envoyer la clé Groq dans l'en-tête X-Groq-Key
             resp.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
             resp.headers["Access-Control-Allow-Headers"] = "X-Groq-Key, Content-Type"
             resp.headers["Access-Control-Max-Age"] = "86400"
@@ -91,8 +75,8 @@ def cors(resp):
 
 
 @app.errorhandler(413)
-def too_big(_e):
-    return jsonify(error="Fichier trop gros (25 Mo maximum par morceau)."), 413
+def too_big(_):
+    return jsonify(error="Fichier trop lourd pour Groq (25 Mo au maximum)."), 413
 
 
 @app.get("/")
@@ -102,38 +86,46 @@ def home():
 
 @app.post("/groq/transcribe")
 def groq_transcribe():
-    """Transmet un morceau de son à Groq avec la clé Groq de l'utilisateur (X-Groq-Key). La clé n'est ni enregistrée ni écrite dans les journaux."""
     key = request.headers.get("X-Groq-Key", "").strip()
-    if not key.startswith("gsk_") or len(key) > 200:
-        return jsonify(error="Clé Groq manquante ou invalide."), 400
-    ctype = request.headers.get("Content-Type", "")
-    if not ctype.startswith("multipart/form-data"):
-        return jsonify(error="Envoi invalide."), 400
-    slot = take_relay()
-    if slot is None:
-        return jsonify(error="Relais occupé, réessaie dans quelques secondes."), 503
+    if not key:
+        return jsonify(error="Clé Groq manquante."), 401
+    f = request.files.get("file")
+    if f is None:
+        return jsonify(error="Aucun fichier reçu."), 400
+    model = request.form.get("model", GROQ_MODELS[0])
+    fmt = request.form.get("response_format", "text")
+    if model not in GROQ_MODELS or fmt not in GROQ_FORMATS:
+        return jsonify(error="Réglage non pris en charge."), 400
     try:
-        body = request.get_data()
-        req = urllib.request.Request(
+        temperature = min(max(float(request.form.get("temperature", "0")), 0.0), 1.0)
+    except ValueError:
+        temperature = 0.0
+    slot = take_slot()
+    if slot is None:
+        return jsonify(error="Serveur occupé, réessaie dans une minute."), 503
+    try:
+        up = requests.post(
             GROQ_URL,
-            data=body,
-            method="POST",
-            headers={
-                "Authorization": "Bearer " + key,
-                "Content-Type": ctype,
-                "User-Agent": "Resumo-relay/1.0",
-                "Accept": "application/json, text/plain",
-            },
+            headers={"Authorization": "Bearer " + key},
+            files={"file": (f.filename or "audio.mp3", f.stream, f.mimetype or "application/octet-stream")},
+            data={"model": model, "response_format": fmt, "temperature": str(temperature)},
+            timeout=(10, 240),
         )
-        try:
-            with urllib.request.urlopen(req, timeout=170) as r:
-                return Response(r.read(), status=r.status, content_type=r.headers.get("Content-Type", "text/plain"))
-        except urllib.error.HTTPError as e:
-            return Response(e.read(), status=e.code, content_type=e.headers.get("Content-Type", "application/json"))
-        except (urllib.error.URLError, TimeoutError, OSError):
-            return jsonify(error="Groq ne répond pas depuis le serveur."), 502
+    except requests.Timeout:
+        return jsonify(error="Groq ne répond pas (délai dépassé)."), 504
+    except requests.RequestException:
+        return jsonify(error="Le serveur n'arrive pas à joindre Groq."), 502
     finally:
-        free_relay(slot)
+        free_slot(slot)
+
+    ctype = up.headers.get("Content-Type", "text/plain").split(";")[0].strip().lower()
+    if up.status_code >= 400 and ctype != "application/json":
+        # Réponse d'erreur qui n'est pas du JSON (page d'un pare-feu, par exemple) : on la remplace par un message lisible
+        return jsonify(error=f"Groq a répondu {up.status_code}."), up.status_code
+    resp = Response(up.content, status=up.status_code, mimetype=ctype)
+    if up.headers.get("Retry-After"):
+        resp.headers["Retry-After"] = up.headers["Retry-After"]
+    return resp
 
 
 @app.get("/audio")
